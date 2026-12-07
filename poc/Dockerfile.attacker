@@ -1,0 +1,33 @@
+# Attacker image for the H-M-21 Raft HA PoC.
+#
+# Same build as ops/docker/Dockerfile.l2-node, but the build context is the
+# PATCHED tree (morph-attacker/) where:
+#   - tm-patched/ holds morph-l2/tendermint @ v0.3.12 with poc/fake-sign.patch
+#     applied, and
+#   - go.work carries `replace github.com/tendermint/tendermint => ./tm-patched`.
+#
+# The COPY order differs from stock on purpose: the whole tree is copied
+# BEFORE `go mod download`, because the go.work replace points at
+# ./tm-patched inside the tree (the stock Dockerfile downloads modules before
+# the tree exists, which would fail to resolve the local replace).
+#
+# Everything else — honest cluster image, geth image — is built from the
+# PRISTINE tree with the stock Dockerfiles. Only this image carries the patch,
+# and the patch is env-gated (MORPH_POC_FAKE_SIGN=1) and inert otherwise.
+FROM ghcr.io/morph-l2/go-ubuntu-builder:go-1.24-ubuntu as builder
+
+COPY . /morph
+WORKDIR /morph/node
+RUN go mod download
+RUN make build
+
+FROM ghcr.io/morph-l2/go-ubuntu-builder:go-1.24-ubuntu
+
+RUN apt-get -qq update \
+    && apt-get -qq install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /morph/node/build/bin/tendermint /usr/local/bin/
+COPY --from=builder /morph/node/build/bin/morphnode /usr/local/bin/
+
+CMD ["morphnode", "--home", "/data"]
