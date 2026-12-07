@@ -70,6 +70,9 @@ def main():
         fresh_key = os.path.join(tmp, "config", "node_key.json")
         attacker_id = node_id(fresh_key)
         print(f"attacker node id: {attacker_id}")
+        # Read the key into memory BEFORE the finally block deletes the temp dir
+        # (run2 step 21 failed here: copyfile ran after rmtree removed it).
+        fresh_key_bytes = open(fresh_key, "rb").read()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -77,7 +80,8 @@ def main():
     if os.path.exists(attacker_home):
         shutil.rmtree(attacker_home)
     shutil.copytree(template, attacker_home)
-    shutil.copyfile(fresh_key, os.path.join(attacker_home, "config", "node_key.json"))
+    with open(os.path.join(attacker_home, "config", "node_key.json"), "wb") as f:
+        f.write(fresh_key_bytes)
     for stale in ("config/priv_validator_key.json",
                   "data/priv_validator_state.json"):
         p = os.path.join(attacker_home, stale)
