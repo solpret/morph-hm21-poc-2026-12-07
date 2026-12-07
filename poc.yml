@@ -1,0 +1,214 @@
+# H-M-21 Raft HA PoC — GitHub Actions venue.
+#
+# Venue rationale (see skill github_actions_poc_fallback): heavy PoCs never run
+# on the VM; Codespace is at 100% quota until the 1 Jan 2027 reset. This
+# workflow runs the repo's own devnet HA cluster (make devnet-up-cluster) plus
+# one attacker node, all on a GitHub-hosted runner, all localhost-only.
+# No live probing, no funds, no submit, no contact with Morph/BugRap.
+#
+# Triggered manually only (workflow_dispatch). Run twice for gate G1:
+#   run1    — first clean run
+#   run2-g1 — repeat from scratch; must give the same verdict + phase pattern
+#
+# Pins: morph-l2/morph @ b65aae41, morph-l2/tendermint @ v0.3.12 (= c6602384),
+# go-ethereum submodule @ morph-v2.2.9 (= 830ffb64, via `make submodules`).
+name: H-M-21 Raft HA PoC
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_label:
+        description: "Run label (run1, run2-g1, ...)"
+        required: true
+        default: "run1"
+
+run-name: H-M-21 PoC ${{ inputs.run_label }}
+
+jobs:
+  poc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      MORPH_REF: b65aae416f30423a6cbc12290d52aaf1acc0063d
+      GETH_REF: 830ffb64cb6e219952ba620a792a8ae5f094ee5e
+      TM_TAG: v0.3.12
+      POC_RUN_LABEL: ${{ inputs.run_label }}
+      GOTOOLCHAIN: local
+    steps:
+      - name: Checkout PoC repo
+        uses: actions/checkout@v4
+
+      - name: Checkout morph @ pinned commit
+        uses: actions/checkout@v4
+        with:
+          repository: morph-l2/morph
+          ref: ${{ env.MORPH_REF }}
+          path: morph
+
+      - name: Verify pinned morph commit
+        run: |
+          cd morph
+          test "$(git rev-parse HEAD)" = "$MORPH_REF"
+          git rev-parse HEAD
+
+      - name: Set up Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - name: Set up Node 20 + Yarn 1
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Yarn 1
+        run: npm install -g yarn@1.22.22
+
+      - name: Set up Foundry (cast, for devnet scripts)
+        uses: foundry-rs/foundry-toolchain@v1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Disk + Docker info
+        run: |
+          df -h
+          docker version
+          docker compose version
+
+      - name: Init submodules (go-ethereum @ morph-v2.2.9)
+        run: |
+          cd morph && make submodules
+          test "$(git -C go-ethereum rev-parse HEAD)" = "$GETH_REF"
+          git -C go-ethereum rev-parse HEAD
+
+      - name: Build tendermint binary (devnet setup needs it)
+        run: |
+          export PATH="$HOME/go/bin:$PATH"
+          cd morph/node && make install-tendermint
+          tendermint version
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Ensure go-ubuntu-builder base image
+        run: |
+          if docker pull ghcr.io/morph-l2/go-ubuntu-builder:go-1.24-ubuntu; then
+            # Also tag under the local name the Makefile target looks for, so
+            # `make devnet-up-cluster` does not rebuild it.
+            docker tag ghcr.io/morph-l2/go-ubuntu-builder:go-1.24-ubuntu \
+              morph/go-ubuntu-builder:go-1.24-ubuntu
+          else
+            cd morph && make go-ubuntu-builder
+            docker tag morph/go-ubuntu-builder:go-1.24-ubuntu \
+              ghcr.io/morph-l2/go-ubuntu-builder:go-1.24-ubuntu
+          fi
+
+      - name: Build honest images (morph-geth, morph-node)
+        run: |
+          docker buildx build --load \
+            --cache-from type=gha,scope=morph-geth \
+            --cache-to type=gha,mode=max,scope=morph-geth \
+            -t morph-geth:latest -f morph/ops/docker/Dockerfile.l2-geth morph/
+          docker buildx build --load \
+            --cache-from type=gha,scope=morph-node \
+            --cache-to type=gha,mode=max,scope=morph-node \
+            -t morph-node:latest -f morph/ops/docker/Dockerfile.l2-node morph/
+
+      - name: Prepare attacker tree + build attacker image
+        run: |
+          set -euo pipefail
+          rm -rf morph-attacker
+          cp -a morph morph-attacker
+          cd morph-attacker
+          rm -rf .git go-ethereum
+          git clone --depth 1 --branch "$TM_TAG" \
+            https://github.com/morph-l2/tendermint.git tm-patched
+          cd tm-patched
+          git apply ../../poc/fake-sign.patch
+          git diff --stat
+          cd ..
+          rm -rf tm-patched/.git
+          printf '\nreplace github.com/tendermint/tendermint => ./tm-patched\n' >> go.work
+          grep -n "tm-patched" go.work
+          cd ..
+          docker buildx build --load \
+            --cache-from type=gha,scope=morph-node-attacker \
+            --cache-to type=gha,mode=max,scope=morph-node-attacker \
+            -t morph-node-attacker:latest -f poc/Dockerfile.attacker morph-attacker/
+
+      - name: Build peripheral images (submitter, oracle, challenger)
+        run: |
+          docker buildx build --load \
+            --cache-from type=gha,scope=morph-submitter \
+            --cache-to type=gha,mode=max,scope=morph-submitter \
+            -t morph-tx-submitter:latest -f morph/ops/docker/Dockerfile.submitter morph/
+          docker buildx build --load \
+            --cache-from type=gha,scope=morph-oracle \
+            --cache-to type=gha,mode=max,scope=morph-oracle \
+            -t morph-oracle:latest -f morph/ops/docker/Dockerfile.oracle morph/
+          docker buildx build --load \
+            --cache-from type=gha,scope=morph-challenger \
+            --cache-to type=gha,mode=max,scope=morph-challenger \
+            -t morph-challenger:latest -f morph/challenger/Dockerfile morph/
+
+      - name: Install contracts deps
+        run: cd morph/contracts && yarn install --frozen-lockfile
+
+      - name: Devnet node setup (generate .devnet homes)
+        run: |
+          export PATH="$HOME/go/bin:$PATH"
+          cd morph/ops/devnet-morph
+          python3 -c "import devnet; from devnet.setup_nodes import setup_devnet_nodes; setup_devnet_nodes()"
+
+      - name: Set up attacker home + EL key
+        run: |
+          export PATH="$HOME/go/bin:$PATH"
+          python3 poc/setup_attacker.py --morph-dir ./morph
+
+      - name: Bring up devnet HA cluster (L1 + deploy + L2)
+        run: |
+          export PATH="$HOME/go/bin:$PATH"
+          cd morph && make devnet-up-cluster
+        timeout-minutes: 150
+
+      - name: Start attacker containers
+        run: |
+          cd morph/ops/docker
+          docker compose -f docker-compose-devnet.yml -f docker-compose-cluster.yml \
+            -f ../../../poc/attacker-compose.yml up -d attacker-el attacker-node
+          sleep 5
+          docker ps --format '{{.Names}} {{.Status}} {{.Ports}}' | sort
+
+      - name: Run PoC driver
+        run: python3 poc/driver.py
+        timeout-minutes: 90
+
+      - name: Show RESULT.json
+        if: always()
+        run: cat poc/RESULT.json 2>/dev/null || echo "RESULT.json missing"
+
+      - name: Dump container logs
+        if: always()
+        run: |
+          mkdir -p poc/logs
+          cd morph/ops/docker
+          for c in layer1-el node-0 node-1 ha-node-0 ha-node-1 ha-node-2 attacker-node attacker-el; do
+            docker logs "$c" > "../../../poc/logs/$c.log" 2>&1 || echo "no logs for $c"
+          done
+          docker ps -a --format '{{.Names}} {{.Status}}' | sort > ../../../poc/logs/ps.txt || true
+          docker compose -f docker-compose-devnet.yml -f docker-compose-cluster.yml \
+            -f ../../../poc/attacker-compose.yml ps > ../../../poc/logs/compose-ps.txt 2>&1 || true
+
+      - name: Upload PoC artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hm21-poc-${{ inputs.run_label }}
+          path: |
+            poc/RESULT.json
+            poc/logs/
+          retention-days: 30
