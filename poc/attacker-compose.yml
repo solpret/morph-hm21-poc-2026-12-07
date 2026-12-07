@@ -1,0 +1,83 @@
+# H-M-21 PoC overlay: attacker EL + attacker morphnode.
+#
+# Invoked TOGETHER with the devnet files so all services share one compose
+# project ("docker") and one network:
+#   docker compose -f docker-compose-devnet.yml -f docker-compose-cluster.yml \
+#                  -f ../../../poc/attacker-compose.yml up -d attacker-el attacker-node
+# Relative volume paths resolve against the project directory (ops/docker),
+# exactly like the cluster file's.
+#
+# The attacker node is a REAL morphnode (patched build, see
+# poc/fake-sign.patch) with its own geth EL. It holds NO sequencer private
+# key (MORPH_NODE_SEQUENCER_PRIVATE_KEY is deliberately absent) and its HA
+# RPC token is empty (devnet default), so:
+#   - ha_nodeInfo reports signerAddrs == [] (verified by the driver, phase 2)
+#   - any block it "signs" cannot carry a valid sequencer signature
+#   - it can only join / take leadership via the unauthenticated HA RPC,
+#     which the driver exercises from a separate process (G3).
+services:
+  attacker-el:
+    container_name: attacker-el
+    image: morph-geth:latest
+    restart: unless-stopped
+    ports:
+      - "9445:8545"
+      - "9446:8546"
+      - "8551"
+      - "6060"
+      - "30303"
+    volumes:
+      - ".devnet/attacker-el:/db"
+      - "${PWD}/jwt-secret.txt:/jwt-secret.txt"
+      - "${PWD}/../l2-genesis/.devnet/genesis-l2.json:/genesis.json"
+      - "${PWD}/ha-nodekey-attacker:/db/geth/nodekey"
+      - "${PWD}/static-nodes-cluster.json:/db/geth/static-nodes.json"
+    environment:
+      - RUST_LOG=${RUST_LOG}
+    entrypoint:
+      - "/bin/bash"
+      - "/entrypoint.sh"
+
+  attacker-node:
+    container_name: attacker-node
+    depends_on:
+      attacker-el:
+        condition: service_started
+      ha-node-0:
+        condition: service_started
+    image: morph-node-attacker:latest
+    restart: unless-stopped
+    ports:
+      - "26656"
+      - "27957:26657"
+      - "26658"
+      - "26660"
+      - "9801:9401"
+    environment:
+      # NO MORPH_NODE_SEQUENCER_PRIVATE_KEY — attacker holds no sequencer key.
+      - MORPH_NODE_SEQUENCER_UPGRADE_TIME=${SEQUENCER_UPGRADE_TIME:-0}
+      - MORPH_NODE_L2_ETH_RPC=http://attacker-el:8545
+      - MORPH_NODE_L2_ENGINE_RPC=http://attacker-el:8551
+      - MORPH_NODE_L2_ENGINE_AUTH=${JWT_SECRET_PATH}
+      - MORPH_NODE_L1_ETH_RPC=${L1_ETH_RPC}
+      - MORPH_NODE_L1_ETH_BEACON_RPC=${L1_BEACON_CHAIN_RPC}
+      - MORPH_NODE_SYNC_DEPOSIT_CONTRACT_ADDRESS=${MORPH_PORTAL:-0x6900000000000000000000000000000000000001}
+      - MORPH_NODE_L1_CONFIRMATIONS=0
+      - MORPH_NODE_ROLLUP_ADDRESS=${MORPH_ROLLUP:-0x6900000000000000000000000000000000000010}
+      - MORPH_NODE_SYNC_START_HEIGHT=${MORPH_NODE_SYNC_START_HEIGHT:-1}
+      - MORPH_NODE_UPGRADE_BATCH_TIME=${BATCH_UPGRADE_TIME}
+      - MORPH_NODE_L1_SEQUENCER_CONTRACT=${L1_SEQUENCER_CONTRACT}
+      - MORPH_NODE_HA_ENABLED=true
+      - MORPH_NODE_HA_JOIN=ha-node-0:9401
+      - MORPH_NODE_HA_SERVER_ID=attacker-node
+      - MORPH_NODE_HA_ADVERTISED_ADDR=attacker-node:9400
+      # No MORPH_NODE_HA_RPC_TOKEN: the attacker's own RPC is unauthenticated
+      # (same as the devnet members); irrelevant to the finding.
+      # Patch gate: exactly one fake-signed block, then silence.
+      - MORPH_POC_FAKE_SIGN=1
+    volumes:
+      - ".devnet/attacker-node:${NODE_DATA_DIR}"
+      - "${PWD}/jwt-secret.txt:${JWT_SECRET_PATH}"
+    command: >
+      morphnode
+      --home $NODE_DATA_DIR
