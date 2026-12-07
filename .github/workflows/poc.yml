@@ -107,6 +107,23 @@ jobs:
               ghcr.io/morph-l2/go-ubuntu-builder:go-1.24-ubuntu
           fi
 
+      - name: Patch Dockerfile.l2-node (missing challenger go.mod)
+        run: |
+          # Upstream bug: go.work lists ./challenger, but Dockerfile.l2-node
+          # copies go.mod/go.sum for every workspace module EXCEPT challenger,
+          # so `go mod download` fails with "cannot load module ../challenger".
+          # Patch the pinned checkout copy only (the pin itself is unchanged).
+          python3 - <<'EOF'
+          p = 'morph/ops/docker/Dockerfile.l2-node'
+          s = open(p).read()
+          anchor = 'COPY tx-submitter/go.mod tx-submitter/go.sum /morph/tx-submitter/\n'
+          assert anchor in s, 'anchor not found'
+          assert 'challenger/go.mod' not in s, 'already patched'
+          s = s.replace(anchor, anchor + 'COPY challenger/go.mod challenger/go.sum /morph/challenger/\n', 1)
+          open(p, 'w').write(s)
+          print('patched')
+          EOF
+          grep -n 'challenger/go.mod' morph/ops/docker/Dockerfile.l2-node          
       - name: Build honest images (morph-geth, morph-node)
         run: |
           docker buildx build --load \
