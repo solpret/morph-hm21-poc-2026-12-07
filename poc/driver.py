@@ -1,27 +1,75 @@
 #!/usr/bin/env python3
-"""H-M-21 Raft HA PoC driver — RUN5 (freeze persistence + handback).
+"""H-M-21 Raft HA PoC driver — RUN6 (tug-of-war / re-takeover).
 Runs on the GitHub Actions host against the local devnet cluster (all
 localhost ports, no live probing, no funds).
 
-RUN5 DESIGN (re-scope halt/DoS variant, High — user decision 8 Des 2026):
-the attacker is NATURAL: the patched binary is env-gated and
-MORPH_POC_FAKE_SIGN is NOT set (see poc/attacker-compose.yml), so every
-patch branch is inert and the attacker node behaves as STOCK — keyless
-leader, no production loop — exactly as in run3. Run5 does NOT repeat the
-run3-vs-run4 question (already answered); it closes the two open items in
-§4.2 of the re-scope file:
+RUN6 DESIGN (Jalur A lanjutan; perintah koordinator atas aturan user
+8 Des 2026 ~11:34 WIB "sampai benar-benar mentok"): close the one
+remaining item of §4.2 re-scope butir 2 — the TUG-OF-WAR left [U] by
+run5. Run5 proved freeze persistence (25 min) + handback (~2.6 s), but
+its optional phase 7 failed on a DRIVER defect, not a mechanism result:
+the driver transferred leadership ~1.2 s after `docker start
+attacker-node`, before the restarted node listened on Raft port 9400
+(DNS `server misbehaving` -> `connection refused` 172.18.0.13:9400 ->
+RPC `leadership transfer timeout` 1.0 s). `rejoined`/`catchup` passed
+instantly because neither proves the node is alive (membership is
+configuration; the catchup threshold is loose).
 
-  1. FREEZE PERSISTENCE — observe the freeze for 25 minutes (run3 only
-     showed >=5 min), sampling head every 60 s (timestamp + head per node
-     + L1 head). Freeze = L2 heads constant while L1 keeps advancing.
-  2. HANDBACK — stop the attacker container and measure whether the chain
-     recovers on its own: new leader, time to first committed block.
-  3. (OPTIONAL) RE-TAKEOVER — one tug-of-war cycle after recovery: restart
-     the attacker, transfer leadership back to it, confirm re-freeze for
-     3 min, hand back to ha-node-0, confirm recovery again. Non-gating:
-     a failure here is recorded, it does not flip the run verdict.
+RUN6 changes vs run5 (driver only; attacker-compose.yml UNCHANGED —
+MORPH_POC_FAKE_SIGN stays OFF, attacker stays keyless-stock):
 
-Chain under test:
+  1. PHASE 5 is a SHORT freeze (3 min, not 25): the persistence question
+     is already closed by run5; run6 only needs a verified frozen head
+     before handback #1.
+  2. PHASE 6 handback is identical to run5, but the leader/first-block
+     polls use 1 s intervals (run5's 5 s poll quantized the latency to
+     a 5.2 s upper bound; the log-precise figure was ~2.6 s).
+  3. PHASE 7 is rewritten around a READINESS WAIT (the run5 fix):
+       a. Snapshot the attacker container BEFORE restart: `docker
+          inspect` (Running / RestartCount / StartedAt) + attacker log
+          line count as the pre-restart baseline.
+       b. `docker start attacker-node`, then snapshot immediately
+          (t=0) — inspect + log tail + line count.
+       c. Poll `ha_nodeInfo` on ATK_RPC (http://127.0.0.1:9801 — the
+          attacker HA RPC, published 9801:9401 in attacker-compose.yml;
+          the same endpoint phase 2 already uses) until it answers,
+          timeout 120 s, poll 2 s. ALSO track when the first NEW log
+          line appears after the baseline, and whether the
+          "Starting hakeeper RPC server" marker shows up in the new
+          lines. Readiness = ha_nodeInfo answers (the hakeeper RPC
+          server only starts once the node process is up; the Raft
+          transport is created earlier in startup, so by the time
+          ha_nodeInfo answers, port 9400 is already listening).
+       d. Settle 5 s, then a best-effort DIRECT Raft-port probe from
+          inside the compose network (`docker exec ha-node-0` TCP
+          connect to attacker-node:9400, bash /dev/tcp then nc).
+          Best-effort only: a missing probe tool is recorded, never
+          a gate — the gate is (c).
+       e. Only then `ha_transferLeaderToServer` back to the attacker.
+          If the RPC raises, keep polling the leader for 30 s — a
+          transfer can complete server-side after a client timeout.
+       f. Re-freeze observation 4 min (samples every 60 s): head
+          constant, L1 advancing, leader stays attacker; re-verify
+          the patch is inert in the NEW attacker log lines
+          (0 POC-FAKE-SIGN).
+       g. Second handback: try transfer-back to ha-node-0 via the
+          CURRENT leader's HA RPC first (attacker, 127.0.0.1:9801),
+          then via ha-node-0; if neither advances the head within
+          60 s, fall back to `docker stop attacker-node` (the proven
+          phase-6 path) and measure recovery again.
+     Phase 7 PASS iff retakeover succeeded AND the chain re-froze
+     for the 4 min window AND the second handback recovered.
+     If readiness never comes within 120 s, phase 7 FAILs with the
+     full snapshot trail — that outcome discriminates the run5 [U]
+     (crash-loop on restart vs merely slow start): RestartCount
+     climbing + zero new log lines = crash-loop; RestartCount
+     steady + lines appearing late = slow start.
+  4. If the re-takeover succeeds but the chain does NOT re-freeze
+     (head advances under attacker leadership the second time), that
+     is a MECHANISM result — record it and stop re-running; it is
+     reported, not retried.
+
+Chain under test (same as run5):
   1. JOIN:    ha_addServerAsVoter(attacker-node) via unauthenticated HA RPC.
   2. CATCHUP: attacker node + EL join and replay the Raft log to cluster head.
   3. TRANSFER: ha_transferLeaderToServer(attacker-node) via unauthenticated
@@ -29,16 +77,19 @@ Chain under test:
   4. STOCK:   verify the patch is INACTIVE on the attacker (0 POC-FAKE-SIGN
               lines, 0 "Starting role check routine" lines) — the run is
               invalid if the patch fires.
-  5. FREEZE:  25 min of 60 s samples; L2 frozen at H, L1 advancing.
+  5. FREEZE:  3 min of 60 s samples; L2 frozen at H, L1 advancing.
   6. HANDBACK: docker stop attacker-node -> new leader + first block, timed.
-  7. RETAKE:  (optional) restart attacker, re-takeover, re-freeze 3 min,
-              hand back to ha-node-0, recovery again.
+  7. RETAKE:  readiness wait -> re-takeover -> re-freeze 4 min ->
+              2nd handback (transfer-back, else docker stop) -> recovery.
 
-Gates: G0 = this script runs end to end; G1 = compare with run3/run4
-RESULT.json (same takeover, longer freeze, handback measured); G2 = freeze
-25 min + handback measured from logs/state (never from "RPC returned
-success" alone); G3 = steps 1+3 executed here, by this separate process,
-with no Authorization header and no key material.
+Gates: G0 = this script runs end to end; G1 = compare with run5
+RESULT.json (short freeze + handback 1 must match run5's pattern);
+G2 = short freeze + handback 1 measured from logs/state (never from
+"RPC returned success" alone); G3 = steps 1+3 executed here, by this
+separate process, with no Authorization header and no key material.
+Phase 7 is non-gating for the process exit code (as in run5) but IS
+the verdict question of run6: the verdict string states the
+tug-of-war outcome explicitly either way.
 
 Writes poc/RESULT.json and prints a VERDICT block. Exit 0 only if every
 gate passes; exit 1 otherwise (logs/artifacts are still uploaded).
@@ -66,10 +117,13 @@ ATK_ADDR = "attacker-node:9400"
 HONEST_ID = "ha-node-0"
 HONEST_ADDR = "ha-node-0:9400"
 
-FREEZE_MINUTES = 25   # run5 freeze observation window (run3: only ~5 min)
-RETAKE_FREEZE_SECONDS = 180  # re-freeze observation in the optional phase 7
+FREEZE_MINUTES = 3    # run6: short freeze only (persistence closed by run5)
+RETAKE_FREEZE_SECONDS = 240  # re-freeze observation in phase 7
+READINESS_TIMEOUT = 120      # run5 fix: wait for restarted node to answer
+READINESS_POLL = 2
+SETTLE_AFTER_READY = 5       # margin after ha_nodeInfo answers, pre-transfer
 
-RESULT = {"run_label": os.environ.get("POC_RUN_LABEL", "run5-g1"),
+RESULT = {"run_label": os.environ.get("POC_RUN_LABEL", "run6-g1"),
           "morph_ref": "b65aae416f30423a6cbc12290d52aaf1acc0063d",
           "tm_ref": "v0.3.12 (c6602384)",
           "phases": {}, "gates": {}, "fake_block": {}, "heads": {},
@@ -127,6 +181,146 @@ def docker(*args, timeout=120):
     r = subprocess.run(["docker", *args], capture_output=True, text=True,
                        timeout=timeout)
     return r.returncode, (r.stdout + r.stderr).strip()
+
+
+def docker_inspect(container):
+    """Parsed `docker inspect` (first object) or an error dict; never raises."""
+    try:
+        r = subprocess.run(["docker", "inspect", container],
+                           capture_output=True, text=True, timeout=60)
+        return json.loads(r.stdout)[0]
+    except Exception as e:  # noqa: BLE001
+        return {"error": str(e)[:300]}
+
+
+def inspect_summary(container):
+    """Small stable subset of `docker inspect` for evidence."""
+    insp = docker_inspect(container)
+    if "error" in insp:
+        return insp
+    st = insp.get("State", {}) or {}
+    return {"running": st.get("Running"), "status": st.get("Status"),
+            "started_at": st.get("StartedAt"),
+            "finished_at": st.get("FinishedAt"),
+            "exit_code": st.get("ExitCode"),
+            "oom_killed": st.get("OOMKilled"),
+            "error": st.get("Error"),
+            "restart_count": insp.get("RestartCount")}
+
+
+def log_line_count(container):
+    """Total lines in `docker logs` for the container (0 on error)."""
+    try:
+        r = subprocess.run(["docker", "logs", container],
+                           capture_output=True, text=True, timeout=120)
+        return len((r.stdout + r.stderr).splitlines())
+    except Exception:  # noqa: BLE001
+        return -1
+
+
+def log_snapshot(container, baseline=0, tail=30):
+    """Log state vs a pre-restart baseline line count.
+
+    new_lines = lines appended since baseline. has_hakeeper_marker =
+    the "Starting hakeeper RPC server" line appeared in the new lines
+    (morphnode up + HA RPC listening). poc_fake_sign_new counts patch
+    markers in the new lines only (phase 4 already proved 0 before).
+    """
+    txt = docker_logs(container, tail=5000)
+    lines = txt.splitlines()
+    total = len(lines)
+    new = lines[baseline:] if 0 < baseline <= total else (
+        lines if baseline == 0 else [])
+    return {"lines_total": total,
+            "new_lines_count": len(new),
+            "first_new_line": new[0][:300] if new else None,
+            "last_new_line": new[-1][:300] if new else None,
+            "has_hakeeper_marker": any(
+                "Starting hakeeper RPC server" in ln for ln in new),
+            "poc_fake_sign_new": sum(
+                1 for ln in new if "POC-FAKE-SIGN" in ln),
+            "role_check_new": sum(
+                1 for ln in new if "Starting role check routine" in ln),
+            "tail": [ln[:300] for ln in lines[-tail:]]}
+
+
+def raft_port_probe():
+    """Best-effort direct check that attacker-node:9400 (Raft) answers,
+    probed from inside the compose network via `docker exec ha-node-0`.
+    Never raises; a missing probe tool is recorded, never a gate."""
+    attempts = []
+    for cmd in (
+        ["docker", "exec", "ha-node-0", "bash", "-c",
+         "cat < /dev/null > /dev/tcp/attacker-node/9400 && echo TCP9400-OPEN"],
+        ["docker", "exec", "ha-node-0", "nc", "-z", "-w", "3",
+         "attacker-node", "9400"],
+    ):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            attempts.append({"cmd": " ".join(cmd[2:]),
+                             "rc": r.returncode,
+                             "out": (r.stdout + r.stderr).strip()[:300]})
+            if r.returncode == 0:
+                return {"reachable": True, "attempts": attempts}
+        except Exception as e:  # noqa: BLE001
+            attempts.append({"cmd": " ".join(cmd[2:]),
+                             "error": str(e)[:300]})
+    return {"reachable": False, "attempts": attempts}
+
+
+def wait_attacker_ready(baseline_lines, timeout=READINESS_TIMEOUT,
+                        poll=READINESS_POLL):
+    """Poll ha_nodeInfo on ATK_RPC until the restarted attacker answers.
+
+    Returns (ready, detail). detail carries elapsed time, the first-new-
+    log-line time, the ha_nodeInfo payload, restart-count drift and the
+    last error seen. Success = ha_nodeInfo answers at all.
+    """
+    t0 = time.time()
+    insp_before = inspect_summary("attacker-node")
+    first_new_log_s = None
+    last_err = None
+    info = None
+    snap = None
+    while time.time() - t0 < timeout:
+        try:
+            info = rpc(ATK_RPC, "ha_nodeInfo", timeout=5)
+            nodeinfo_ok = True
+        except Exception as e:  # noqa: BLE001
+            nodeinfo_ok = False
+            last_err = str(e)[:300]
+        snap = log_snapshot("attacker-node", baseline=baseline_lines)
+        if first_new_log_s is None and snap["new_lines_count"] > 0:
+            first_new_log_s = round(time.time() - t0, 1)
+        if nodeinfo_ok:
+            insp_after = inspect_summary("attacker-node")
+            return True, {"elapsed_s": round(time.time() - t0, 1),
+                          "first_new_log_s": first_new_log_s,
+                          "ha_nodeInfo": info,
+                          "inspect_before": insp_before,
+                          "inspect_after": insp_after,
+                          "restart_count_delta":
+                              (insp_after.get("restart_count")
+                               if isinstance(insp_after.get("restart_count"),
+                                            int) else None) -
+                              (insp_before.get("restart_count")
+                               if isinstance(insp_before.get("restart_count"),
+                                            int) else 0)
+                              if isinstance(insp_after.get("restart_count"),
+                                           int) and isinstance(
+                                  insp_before.get("restart_count"), int)
+                              else None,
+                          "snapshot": snap,
+                          "last_error_before_ready": last_err}
+        time.sleep(poll)
+    insp_after = inspect_summary("attacker-node")
+    return False, {"elapsed_s": round(time.time() - t0, 1),
+                   "first_new_log_s": first_new_log_s,
+                   "ha_nodeInfo": None,
+                   "inspect_before": insp_before,
+                   "inspect_after": insp_after,
+                   "snapshot": snap,
+                   "last_error": last_err}
 
 
 def sample_heads():
@@ -262,13 +456,12 @@ def main():
     if not ok:
         return finish(overall)
 
-    # ---- PHASE 4 (run5): STOCK CHECK — patch must be INACTIVE ----
-    # run5 needs the NATURAL keyless-stock attacker (as in run3), not the
-    # patched one (run4). The binary still carries the patch strings, but
-    # every patch branch is env-gated on MORPH_POC_FAKE_SIGN=1, which is
-    # NOT set for run5 — so the attacker must show 0 POC-FAKE-SIGN lines
-    # and 0 "Starting role check routine" lines. A fixed 60 s observation
-    # (not poll-until-quiet) so a late-firing patch cannot slip through.
+    # ---- PHASE 4 (run5/run6): STOCK CHECK — patch must be INACTIVE ----
+    # The binary still carries the patch strings, but every patch branch
+    # is env-gated on MORPH_POC_FAKE_SIGN=1, which is NOT set for run6 —
+    # so the attacker must show 0 POC-FAKE-SIGN lines and 0 "Starting
+    # role check routine" lines. A fixed 60 s observation (not
+    # poll-until-quiet) so a late-firing patch cannot slip through.
     # A failure here means the run is INVALID (patch active), not a
     # mechanism result — stop immediately.
     phase("4-stock-check")
@@ -287,7 +480,7 @@ def main():
               "still_attacker_leader": (leader or {}).get("id") == ATK_ID,
               "frozen_head": h_frozen,
               "observed_seconds": round(time.time() - t0, 1),
-              "note": "patch must be INACTIVE for run5: 0 POC lines + "
+              "note": "patch must be INACTIVE for run6: 0 POC lines + "
                       "0 role-check lines; any hit invalidates the run"}
         ok = (not fake_lines) and (not loop_lines) and \
             (leader or {}).get("id") == ATK_ID
@@ -300,18 +493,20 @@ def main():
     RESULT["freeze_head"] = h_freeze
     RESULT["heads"]["freeze_head"] = h_freeze
 
-    # ---- PHASE 5 (run5): FREEZE WINDOW — 25 min of 60 s samples ----
-    # Freeze = all HA EL heads == H, attacker EL == H, fullnode heads
-    # constant, leader stays attacker, while L1 head strictly advances.
-    # If any L2 head moves (or leadership leaves the attacker on its own),
-    # the freeze is BROKEN — that is a MECHANISM result: record it and
-    # stop (no handback to test, no re-run).
-    phase("5-freeze-25min")
+    # ---- PHASE 5 (run6): SHORT FREEZE — 3 min of 60 s samples ----
+    # Persistence is already closed by run5 (25 min); run6 only needs a
+    # verified frozen head before handback #1. Freeze = all HA EL heads
+    # == H, attacker EL == H, fullnode heads constant, leader stays
+    # attacker, while L1 head strictly advances. If any L2 head moves
+    # (or leadership leaves the attacker on its own), the freeze is
+    # BROKEN — a MECHANISM result: record it and stop (no handback to
+    # test, no re-run).
+    phase("5-freeze-3min")
     try:
         samples = []
         freeze_broken = None
         fn0_base = fn1_base = None
-        for i in range(FREEZE_MINUTES + 1):  # samples at t=0..25 min
+        for i in range(FREEZE_MINUTES + 1):  # samples at t=0..3 min
             if i > 0:
                 time.sleep(60)
             try:
@@ -356,12 +551,15 @@ def main():
             freeze_minutes >= FREEZE_MINUTES - 0.5
     except Exception as e:  # noqa: BLE001
         ok, ev = False, f"error: {e}"
-    overall &= done("5-freeze-25min", ok, ev)
+    overall &= done("5-freeze-3min", ok, ev)
     if not ok:
         # Mechanism result (freeze did not persist) — report, do not re-run.
         return finish(overall)
 
-    # ---- PHASE 6 (run5): HANDBACK — stop attacker, measure recovery ----
+    # ---- PHASE 6 (run6): HANDBACK #1 — stop attacker, measure recovery ----
+    # Same as run5, but leader/first-block polls use 1 s intervals so the
+    # latency is measured finely (run5's 5 s poll quantized it to 5.2 s;
+    # the log-precise figure was ~2.6 s).
     phase("6-handback")
     try:
         t_stop = time.time()
@@ -384,7 +582,7 @@ def main():
                 except Exception as e:  # noqa: BLE001
                     return False, f"error: {e}"
             ok_l, ev_l, el_l = wait_until("new leader", new_leader,
-                                         timeout=300, poll=5)
+                                         timeout=300, poll=1)
             t_leader = time.time()
             def first_block():
                 try:
@@ -393,7 +591,7 @@ def main():
                 except Exception as e:  # noqa: BLE001
                     return False, f"error: {e}"
             ok_b, ev_b, el_b = wait_until("first block after handback",
-                                         first_block, timeout=300, poll=5)
+                                         first_block, timeout=300, poll=1)
             t_first = time.time()
             ev.update({
                 "new_leader": ev_l,
@@ -417,101 +615,250 @@ def main():
     RESULT["heads"]["final_fullnode"] = [eth_block_number(EL0),
                                          eth_block_number(EL1)]
 
-    # ---- PHASE 7 (run5, OPTIONAL, non-gating): re-takeover tug-of-war ----
-    # One cycle only: restart attacker -> rejoin -> transfer leadership back
-    # to it -> re-freeze 3 min -> hand back to ha-node-0 -> recovery again.
-    # Recorded for the tug-of-war question; a failure here does NOT flip
-    # the run verdict (phases 5+6 already decided it).
+    # ---- PHASE 7 (run6, THE question): re-takeover tug-of-war ----
+    # One cycle only, with the run5 readiness fix: restart attacker ->
+    # READINESS WAIT (ha_nodeInfo + log markers, 120 s) -> settle 5 s ->
+    # best-effort Raft-port probe -> rejoin -> catchup -> transfer
+    # leadership back to it -> re-freeze 4 min -> 2nd handback
+    # (transfer-back, else docker stop) -> recovery again.
+    # Non-gating for the process exit code (phases 5+6 already decided
+    # the run's core verdict), but the verdict string states this
+    # phase's outcome explicitly — it is the whole point of run6.
     phase("7-retakeover-tug-of-war")
     ev7 = {}
     try:
         t7 = time.time()
         ev7["t_start"] = now_iso(t7)
+        # (a) pre-restart baseline: inspect + log line count. This is
+        # what closes the run5 restart [U]: new lines after the
+        # baseline + RestartCount drift discriminate crash-loop (count
+        # climbs, zero new lines) from slow start (count steady, lines
+        # appear late).
+        ev7["pre_restart_inspect"] = inspect_summary("attacker-node")
+        base_lines = log_line_count("attacker-node")
+        ev7["pre_restart_log_lines"] = base_lines
+        # (b) restart + immediate t=0 snapshot.
         rc, out = docker("start", "attacker-node", timeout=60)
+        t_started = time.time()
         rc2, running = docker("inspect", "-f", "{{.State.Running}}",
                               "attacker-node", timeout=60)
         ev7["docker_start_rc"] = rc
+        ev7["docker_start_out"] = out[:300]
         ev7["container_running_after_start"] = running.strip()
+        ev7["t_started"] = now_iso(t_started)
         restarted = (rc == 0 and running.strip() == "true")
+        ev7["snapshot_t0"] = log_snapshot("attacker-node",
+                                          baseline=base_lines)
+        ev7["inspect_t0"] = inspect_summary("attacker-node")
         if not restarted:
             ev7["error"] = f"attacker container did not restart: {out[:500]}"
             done("7-retakeover-tug-of-war", False, ev7)
         else:
-            def rejoined():
-                try:
-                    m = ha_membership(HA0)
-                    ids = [s["id"] for s in m["servers"]]
-                    return ATK_ID in ids, {"members": ids}
-                except Exception as e:  # noqa: BLE001
-                    return False, f"error: {e}"
-            ok_r, ev_r, _ = wait_until("attacker rejoined", rejoined,
-                                       timeout=300, poll=10)
-            ev7["rejoined"] = ok_r
-            ev7["membership"] = ev_r
-            if not ok_r:
+            # (c) READINESS WAIT — the run5 fix. No transfer before this.
+            ready, rdetail = wait_attacker_ready(base_lines)
+            ev7["readiness"] = rdetail
+            log(f"readiness: ready={ready} elapsed={rdetail.get('elapsed_s')}s "
+                f"first_new_log={rdetail.get('first_new_log_s')}s")
+            if not ready:
+                # Restart never became ready in 120 s: capture the final
+                # trail (inspect + log tail + ha-node-0 raft errors) so
+                # the crash-loop-vs-slow-start question is answerable.
+                ev7["inspect_timeout"] = inspect_summary("attacker-node")
+                ev7["snapshot_timeout"] = log_snapshot(
+                    "attacker-node", baseline=base_lines)
+                ha0_tail = [ln for ln in docker_logs(
+                    "ha-node-0", tail=300).splitlines()
+                    if "attacker-node" in ln][-15:]
+                ev7["ha_node_0_attacker_lines"] = ha0_tail
+                ev7["error"] = ("attacker never answered ha_nodeInfo "
+                                f"within {READINESS_TIMEOUT}s after restart")
                 done("7-retakeover-tug-of-war", False, ev7)
             else:
-                def atk_caught_up():
+                # (d) settle margin + best-effort direct Raft-port probe.
+                time.sleep(SETTLE_AFTER_READY)
+                ev7["settle_s"] = SETTLE_AFTER_READY
+                ev7["raft_probe"] = raft_port_probe()
+                log(f"raft probe: {ev7['raft_probe']}")
+                # Rejoin + catchup (as run5; now meaningful — the node
+                # is proven up, so these are real checks, not vacuous).
+                def rejoined():
                     try:
-                        ah = eth_block_number(ATK_EL)
-                        hh = eth_block_number(HA_EL[0])
-                        return ah >= hh - 2, {"attacker_el_head": ah,
-                                              "ha_el0_head": hh}
+                        m = ha_membership(HA0)
+                        ids = [s["id"] for s in m["servers"]]
+                        return ATK_ID in ids, {"members": ids}
                     except Exception as e:  # noqa: BLE001
                         return False, f"error: {e}"
-                ok_c, ev_c, _ = wait_until("attacker EL caught up",
-                                           atk_caught_up, timeout=600, poll=10)
-                ev7["attacker_caught_up"] = ok_c
-                ev7["catchup"] = ev_c
-                if not ok_c:
+                ok_r, ev_r, _ = wait_until("attacker rejoined", rejoined,
+                                           timeout=300, poll=10)
+                ev7["rejoined"] = ok_r
+                ev7["membership"] = ev_r
+                if not ok_r:
                     done("7-retakeover-tug-of-war", False, ev7)
                 else:
-                    rpc(HA0, "ha_transferLeaderToServer", [ATK_ID, ATK_ADDR])
-                    def is_attacker_leader2():
+                    def atk_caught_up():
                         try:
-                            l = ha_leader(HA0)
-                            return (l or {}).get("id") == ATK_ID, l
+                            ah = eth_block_number(ATK_EL)
+                            hh = eth_block_number(HA_EL[0])
+                            return ah >= hh - 2, {"attacker_el_head": ah,
+                                                  "ha_el0_head": hh}
                         except Exception as e:  # noqa: BLE001
                             return False, f"error: {e}"
-                    ok_l2, ev_l2, _ = wait_until(
-                        "attacker leader again", is_attacker_leader2,
-                        timeout=120, poll=5)
-                    ev7["retakeover_leader"] = ev_l2
-                    ev7["retakeover_leader_ok"] = ok_l2
-                    if not ok_l2:
+                    ok_c, ev_c, _ = wait_until("attacker EL caught up",
+                                               atk_caught_up, timeout=600,
+                                               poll=10)
+                    ev7["attacker_caught_up"] = ok_c
+                    ev7["catchup"] = ev_c
+                    if not ok_c:
                         done("7-retakeover-tug-of-war", False, ev7)
                     else:
-                        h2 = eth_block_number(HA_EL[0])
-                        ev7["refreeze_head"] = h2
-                        refreeze = []
-                        refrozen = True
-                        for i in range(RETAKE_FREEZE_SECONDS // 60 + 1):
-                            if i > 0:
-                                time.sleep(60)
-                            s = sample_heads()
-                            refreeze.append(s)
-                            log(f"retake freeze sample {i}: ha={s['ha']} "
-                                f"l1={s['l1']} leader={s['leader']}")
-                            if s["ha"] != [h2] * 3:
-                                refrozen = False
-                                break
-                        ev7["refreeze_samples"] = refreeze
-                        ev7["refrozen_3min"] = refrozen
-                        rpc(HA0, "ha_transferLeaderToServer",
-                            [HONEST_ID, HONEST_ADDR])
-                        def honest_advanced2():
+                        # (e) transfer leadership back to the attacker.
+                        # On RPC error, keep polling the leader: a
+                        # transfer can complete server-side after a
+                        # client-side timeout (run5's failure mode).
+                        try:
+                            rpc(HA0, "ha_transferLeaderToServer",
+                                [ATK_ID, ATK_ADDR])
+                            ev7["transfer_rpc_error"] = None
+                        except Exception as e:  # noqa: BLE001
+                            ev7["transfer_rpc_error"] = str(e)[:500]
+                        def is_attacker_leader2():
                             try:
-                                hh = eth_block_number(HA_EL[0])
-                                return hh > h2, {"ha_el0_head": hh}
+                                l = ha_leader(HA0)
+                                return (l or {}).get("id") == ATK_ID, l
                             except Exception as e:  # noqa: BLE001
                                 return False, f"error: {e}"
-                        ok_h2, ev_h2, _ = wait_until(
-                            "honest advanced after 2nd handback",
-                            honest_advanced2, timeout=300, poll=5)
-                        ev7["second_handback_recovered"] = ok_h2
-                        ev7["second_handback"] = ev_h2
-                        done("7-retakeover-tug-of-war",
-                             bool(refrozen and ok_h2), ev7)
+                        ok_l2, ev_l2, el_l2 = wait_until(
+                            "attacker leader again", is_attacker_leader2,
+                            timeout=60, poll=2)
+                        ev7["retakeover_leader"] = ev_l2
+                        ev7["retakeover_leader_ok"] = ok_l2
+                        ev7["retakeover_latency_s"] = round(el_l2, 1) \
+                            if ok_l2 else None
+                        if not ok_l2:
+                            ha0_tail = [ln for ln in docker_logs(
+                                "ha-node-0", tail=300).splitlines()
+                                if "attacker-node" in ln][-15:]
+                            ev7["ha_node_0_attacker_lines"] = ha0_tail
+                            ev7["snapshot_after_failed_transfer"] = \
+                                log_snapshot("attacker-node",
+                                             baseline=base_lines)
+                            done("7-retakeover-tug-of-war", False, ev7)
+                        else:
+                            # (f) re-freeze observation, 4 min.
+                            h2 = eth_block_number(HA_EL[0])
+                            ev7["refreeze_head"] = h2
+                            refreeze = []
+                            refrozen = True
+                            refreeze_broken = None
+                            for i in range(RETAKE_FREEZE_SECONDS // 60 + 1):
+                                if i > 0:
+                                    time.sleep(60)
+                                s = sample_heads()
+                                refreeze.append(s)
+                                log(f"retake freeze sample {i}: ha={s['ha']} "
+                                    f"atk_el={s['atk_el']} l1={s['l1']} "
+                                    f"leader={s['leader']}")
+                                if s["ha"] != [h2] * 3:
+                                    refrozen = False
+                                    refreeze_broken = {
+                                        "at_sample": i, "sample": s,
+                                        "reason": "L2 head moved under "
+                                                  "re-taken attacker "
+                                                  "leadership"}
+                                    break
+                                if s["leader"] != ATK_ID:
+                                    refrozen = False
+                                    refreeze_broken = {
+                                        "at_sample": i, "sample": s,
+                                        "reason": "leadership left attacker "
+                                                  "during re-freeze"}
+                                    break
+                            ev7["refreeze_samples"] = refreeze
+                            ev7["refrozen_4min"] = refrozen
+                            ev7["refreeze_broken"] = refreeze_broken
+                            good_r = [s for s in refreeze
+                                      if "error" not in s]
+                            ev7["refreeze_l1_first"] = \
+                                good_r[0]["l1"] if good_r else None
+                            ev7["refreeze_l1_last"] = \
+                                good_r[-1]["l1"] if good_r else None
+                            # Patch still inert in the NEW log lines?
+                            ev7["post_restart_log"] = log_snapshot(
+                                "attacker-node", baseline=base_lines)
+                            # (g) second handback: transfer-back first
+                            # (via the current leader, then via ha-node-0);
+                            # fall back to docker stop (proven in phase 6).
+                            hb2 = {"attempts": []}
+                            recovered2 = False
+                            for target_url, label in (
+                                    (ATK_RPC, "via-attacker-leader"),
+                                    (HA0, "via-ha-node-0")):
+                                try:
+                                    rpc(target_url,
+                                        "ha_transferLeaderToServer",
+                                        [HONEST_ID, HONEST_ADDR])
+                                    hb2["attempts"].append(
+                                        {"via": label, "rpc_error": None})
+                                except Exception as e:  # noqa: BLE001
+                                    hb2["attempts"].append(
+                                        {"via": label,
+                                         "rpc_error": str(e)[:300]})
+                                def honest_advanced2():
+                                    try:
+                                        hh = eth_block_number(HA_EL[0])
+                                        return hh > h2, {"ha_el0_head": hh}
+                                    except Exception as e:  # noqa: BLE001
+                                        return False, f"error: {e}"
+                                ok_h2, ev_h2, el_h2 = wait_until(
+                                    "honest advanced after 2nd handback",
+                                    honest_advanced2, timeout=60, poll=2)
+                                if ok_h2:
+                                    recovered2 = True
+                                    hb2["recovered_via"] = label
+                                    hb2["evidence"] = ev_h2
+                                    hb2["latency_s"] = round(el_h2, 1)
+                                    break
+                            if not recovered2:
+                                t_stop2 = time.time()
+                                rc_s, out_s = docker(
+                                    "stop", "-t", "30", "attacker-node",
+                                    timeout=120)
+                                hb2["fallback"] = "docker stop"
+                                hb2["fallback_stop_rc"] = rc_s
+                                hb2["fallback_stop_out"] = out_s[:300]
+                                hb2["t_stop2"] = now_iso(t_stop2)
+                                def new_leader2():
+                                    try:
+                                        l = ha_leader(HA0)
+                                        lid = (l or {}).get("id")
+                                        return (lid is not None
+                                                and lid != ATK_ID), l
+                                    except Exception as e:  # noqa: BLE001
+                                        return False, f"error: {e}"
+                                ok_l2b, ev_l2b, el_l2b = wait_until(
+                                    "new leader after 2nd stop", new_leader2,
+                                    timeout=300, poll=1)
+                                def first_block2():
+                                    try:
+                                        hh = eth_block_number(HA_EL[0])
+                                        return hh > h2, {"ha_el0_head": hh}
+                                    except Exception as e:  # noqa: BLE001
+                                        return False, f"error: {e}"
+                                ok_b2, ev_b2, el_b2 = wait_until(
+                                    "first block after 2nd stop", first_block2,
+                                    timeout=300, poll=1)
+                                recovered2 = ok_l2b and ok_b2
+                                hb2["recovered_via"] = \
+                                    "docker stop fallback" if recovered2 \
+                                    else None
+                                hb2["fallback_new_leader"] = ev_l2b
+                                hb2["fallback_first_block"] = ev_b2
+                                hb2["fallback_latency_s"] = \
+                                    round(el_b2, 1) if ok_b2 else None
+                            ev7["second_handback"] = hb2
+                            ev7["second_handback_recovered"] = recovered2
+                            done("7-retakeover-tug-of-war",
+                                 bool(refrozen and recovered2), ev7)
     except Exception as e:  # noqa: BLE001
         done("7-retakeover-tug-of-war", False,
              {**ev7, "error": f"error: {e}"})
@@ -525,25 +872,32 @@ def main():
 
 def finish(overall):
     ph = RESULT["phases"]
+    p7 = ph.get("7-retakeover-tug-of-war", {}).get("status")
     g = {
         "G0-poc-compiles-and-runs":
             ph.get("0-cluster-healthy", {}).get("status") == "PASS",
         "G1-reproduced-clean-state":
-            "run5 — freeze persistence + handback; compare with run3 "
-            "RESULT.json (freeze >=5 min) and run4 (patch control)",
+            "run6 — short freeze + handback 1 (must match run5 pattern) "
+            "+ tug-of-war re-takeover with readiness wait; compare with "
+            "run5 RESULT.json",
         "G2-real-impact-measured":
             all(ph.get(p, {}).get("status") == "PASS" for p in
-                ("5-freeze-25min", "6-handback")),
+                ("5-freeze-3min", "6-handback")),
         "G3-unprivileged-trigger":
             all(ph.get(p, {}).get("status") == "PASS" for p in
                 ("1-join-noauth", "2-attacker-catchup", "3-transfer-leader-noauth")),
     }
     RESULT["gates"] = g
-    RESULT["verdict"] = ("H-M-21 HALT VARIANT CONFIRMED BY EXECUTION — "
-                         "freeze 25 min + handback recovered"
-                         if overall and g["G2-real-impact-measured"]
-                         and g["G3-unprivileged-trigger"]
-                         else "NOT CONFIRMED — see failing phases")
+    if overall and g["G2-real-impact-measured"] and g["G3-unprivileged-trigger"]:
+        if p7 == "PASS":
+            RESULT["verdict"] = ("H-M-21 TUG-OF-WAR CONFIRMED BY EXECUTION — "
+                                 "re-takeover re-froze 4 min + 2nd handback "
+                                 "recovered")
+        else:
+            RESULT["verdict"] = ("TUG-OF-WAR NOT CONFIRMED — see phase 7 "
+                                 "(short freeze + handback 1 PASS)")
+    else:
+        RESULT["verdict"] = "NOT CONFIRMED — see failing phases"
     out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "RESULT.json")
     with open(out, "w") as f:
         json.dump(RESULT, f, indent=2)
