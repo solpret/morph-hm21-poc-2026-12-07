@@ -39,6 +39,23 @@ index a38b687..b5443f2 100644
  // SetBlockIntervals sets the sequencer block-production intervals. It must be
  // called before NewStateV2 on any node with a signer. Both values must be
  // positive and the fast (txpool poll) interval must be strictly smaller than
+@@ -199,7 +199,15 @@ func (s *StateV2) OnStart() error {
+ 	// Fullnode (no signer) does not produce blocks; applyRoutine is managed by the reactor.
+ 	// Nodes with signer start roleCheckRoutine, which handles dynamic role detection.
+-	if s.signer != nil {
++	// POC-FAKE-SIGN (H-M-21 PoC, attacker build only): also start the
++	// production loop when MORPH_POC_FAKE_SIGN=1, even without a signer.
++	// Without this, a keyless leader never runs produceBlock, so the
++	// fake-sign branch in isActiveSequencer() is never reached and the
++	// chain simply freezes after leadership transfer (run3-g1: ELs
++	// stuck at head 7). The branch in isActiveSequencer() returns true
++	// only for the attacker leader under this env flag, so honest
++	// nodes are unaffected.
++	if s.signer != nil || os.Getenv("MORPH_POC_FAKE_SIGN") == "1" {
+ 		go s.roleCheckRoutine()
+ 	}
+ 
+ 	return nil
 @@ -330,6 +350,18 @@ func (s *StateV2) isActiveSequencer() (signingAddr common.Address, active bool)
  	if lb == nil {
  		return common.Address{}, false

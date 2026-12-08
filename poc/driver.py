@@ -217,6 +217,28 @@ def main():
     if not ok:
         return finish(overall)
 
+    # ---- PHASE 4 PRE-CHECK (run4): patch must be live on the attacker ----
+    # The fake-sign branch only runs inside roleCheckRoutine; in run3-g1 the
+    # loop never started (gate: signer != nil), so no POC-FAKE-SIGN line ever
+    # appeared and the driver waited the full 300 s for a block that could
+    # never come. Fail fast when the patch is not live instead.
+    phase("4-precheck-patch-live")
+    def patch_live():
+        try:
+            lg = docker_logs("attacker-node", tail=5000)
+            hits = [ln for ln in lg.splitlines()
+                    if "POC-FAKE-SIGN: attacker leader active" in ln]
+            return bool(hits), {"poc_fake_sign_lines": hits[:2]}
+        except Exception as e:  # noqa: BLE001
+            return False, f"error: {e}"
+    ok, ev, _ = wait_until("patch live", patch_live, timeout=60, poll=5)
+    if not ok:
+        ev = {"error": "patch tidak aktif — no POC-FAKE-SIGN line in "
+              "attacker-node log within 60 s of leadership transfer"}
+    overall &= done("4-precheck-patch-live", ok, ev)
+    if not ok:
+        return finish(overall)
+
     # ---- PHASE 4: fake block committed by attacker leader ----
     phase("4-fake-block")
     h_pre = eth_block_number(HA_EL[0])
