@@ -157,6 +157,21 @@ jobs:
             --cache-to type=gha,mode=max,scope=morph-node-attacker \
             -t morph-node-attacker:latest -f poc/Dockerfile.attacker morph-attacker/
 
+      - name: Verify attacker binary carries the fake-sign patch
+        run: |
+          set -euo pipefail
+          # run4: distinguish "patch not in binary" from "chain behaviour".
+          # The attacker image must contain the POC-FAKE-SIGN strings.
+          docker create --name atk-bin-check morph-node-attacker:latest
+          docker cp atk-bin-check:/usr/local/bin/morphnode /tmp/morphnode-attacker
+          docker rm atk-bin-check
+          if command -v strings >/dev/null 2>&1; then
+            strings /tmp/morphnode-attacker | grep -q 'POC-FAKE-SIGN' || { echo 'FAIL: POC-FAKE-SIGN not found in attacker binary (strings)'; exit 1; }
+          else
+            grep -a -q 'POC-FAKE-SIGN' /tmp/morphnode-attacker || { echo 'FAIL: POC-FAKE-SIGN not found in attacker binary (grep -a)'; exit 1; }
+          fi
+          echo 'OK: attacker binary carries POC-FAKE-SIGN'
+      
       - name: Build peripheral images (submitter, oracle, challenger)
         run: |
           docker buildx build --load \
