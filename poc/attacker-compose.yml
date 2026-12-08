@@ -73,8 +73,13 @@ services:
       - MORPH_NODE_HA_ADVERTISED_ADDR=attacker-node:9400
       # No MORPH_NODE_HA_RPC_TOKEN: the attacker's own RPC is unauthenticated
       # (same as the devnet members); irrelevant to the finding.
-      # Patch gate: exactly one fake-signed block, then silence.
-      - MORPH_POC_FAKE_SIGN=1
+      # run5: MORPH_POC_FAKE_SIGN is OFF (not set) — the patched binary is
+      # env-gated, so with the flag unset every patch branch is inert and
+      # the attacker node behaves as STOCK (keyless leader, no production
+      # loop), exactly as in run3. Do NOT re-enable the flag for run5:
+      # the freeze + handback test needs the natural keyless-stock
+      # attacker. The driver phase 4-stock-check verifies 0 POC-FAKE-SIGN
+      # lines in the attacker log; any hit invalidates the run.
     volumes:
       - ".devnet/attacker-node:${NODE_DATA_DIR}"
       - "${PWD}/jwt-secret.txt:${JWT_SECRET_PATH}"
